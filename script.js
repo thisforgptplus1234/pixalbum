@@ -318,22 +318,106 @@ function isValidEmailFormat(email) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
-function safeArtworkImageSource(artwork) {
-  // 防止資料庫中的 image_url 被惡意竄改為 javascript:、data:text/html 或第三方追蹤網址。
-  const raw = typeof artwork?.image_url === "string" ? artwork.image_url.trim() : "";
-  if (raw) {
-    try {
-      const url = new URL(raw);
-      const allowedHost = new URL(SUPABASE_URL).host;
-      const allowedPathPrefix = "/storage/v1/object/public/artworks/";
-      if (url.protocol === "https:" && url.host === allowedHost && url.pathname.startsWith(allowedPathPrefix)) {
-        return raw;
-      }
-    } catch (error) {
-      // 非法或不受信任的圖片網址，改由已儲存的像素資料產生預覽。
-    }
+// P3: signed URLs are temporary and never written to the database.
+// Private image previews are loaded with the user's JWT, then kept as local image bytes.
+const ARTWORK_SIGNED_URL_TTL = 300;
+const preparedArtworkImages = new WeakMap();
+let artworkGalleryGeneration = 0;
+let artworkAdminGeneration = 0;
+let artworkModalGeneration = 0;
+
+function isApprovedPublicImage(artwork) {
+  return artwork?.is_public === true &&
+    artwork?.review_status === "approved" &&
+    ["active", "featured", "low_activity"].includes(artwork?.lifecycle_status);
+}
+
+function signedArtworkUrlIsSafe(raw, path) {
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:" &&
+      url.host === new URL(SUPABASE_URL).host &&
+      decodeURIComponent(url.pathname) === "/storage/v1/object/sign/artworks/" + path &&
+      Boolean(url.searchParams.get("token"));
+  } catch (_) {
+    return false;
   }
-  return pixelDataToImage(artwork?.pixel_data);
+}
+
+function privateArtworkImageToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    if (!blob || !blob.size || blob.size > 5 * 1024 * 1024) {
+      reject(new Error("Invalid artwork image size"));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("Cannot read downloaded artwork image"));
+    reader.readAsDataURL(new Blob([blob], { type: "image/png" }));
+  });
+}
+
+async function prepareArtworkImages(artworks) {
+  const requestUserId = currentUser?.id || null;
+  const requestAdmin = isAdmin;
+  const rows = (artworks || []).filter(Boolean);
+  const identityStillMatches = () =>
+    requestUserId === (currentUser?.id || null) && requestAdmin === isAdmin;
+
+  // Limit concurrency so the admin dashboard or postcard list cannot flood Storage.
+  for (let offset = 0; offset < rows.length; offset += 6) {
+    if (!identityStillMatches()) return;
+    await Promise.all(rows.slice(offset, offset + 6).map(async artwork => {
+      const path = artwork.image_path;
+      if (!isArtworkPathOwnedBy(path, artwork.user_id)) return;
+      const publicImage = isApprovedPublicImage(artwork);
+      // Frontend checks are only defensive; Storage RLS enforces the real access check.
+      if (!publicImage && (!requestUserId ||
+          (artwork.user_id !== requestUserId && !requestAdmin))) return;
+      try {
+        let source;
+        let expiresAt = Infinity;
+        const storage = supabaseClient.storage.from("artworks");
+        if (publicImage) {
+          const signingStarted = Date.now();
+          const { data, error } = await storage.createSignedUrl(path, ARTWORK_SIGNED_URL_TTL);
+          if (error || !signedArtworkUrlIsSafe(data?.signedUrl, path)) {
+            throw new Error("Unable to obtain an authorized signed URL");
+          }
+          source = data.signedUrl;
+          expiresAt = signingStarted + ARTWORK_SIGNED_URL_TTL * 1000;
+        } else {
+          const { data, error } = await storage.download(path);
+          if (error) throw new Error("Authorized image download failed");
+          source = await privateArtworkImageToDataUrl(data);
+          if (!source.startsWith("data:image/png;base64,")) {
+            throw new Error("Invalid downloaded image");
+          }
+        }
+        if (identityStillMatches()) {
+          preparedArtworkImages.set(artwork, {
+            source, path, publicImage, requestUserId, requestAdmin, expiresAt
+          });
+        }
+      } catch (error) {
+        // Do not fall back to the old public URL or log signed tokens.
+        console.warn("Artwork image could not be loaded:", artwork.id);
+      }
+    }));
+  }
+}
+
+function safeArtworkImageSource(artwork) {
+  const prepared = artwork && preparedArtworkImages.get(artwork);
+  if (!prepared || prepared.path !== artwork.image_path ||
+      prepared.publicImage !== isApprovedPublicImage(artwork) ||
+      prepared.requestUserId !== (currentUser?.id || null) ||
+      prepared.requestAdmin !== isAdmin ||
+      prepared.expiresAt <= Date.now()) {
+    // Never use image_url: its original public endpoint is obsolete.
+    return "";
+  }
+  return prepared.source;
 }
 
 function getAuthRedirectUrl() {
@@ -1083,8 +1167,10 @@ filterButtons.forEach(button => {
    Modal
 ========================= */
 
-function openArtworkModal(artwork) {
-  modalArtworkImage.src = safeArtworkImageSource(artwork);
+async function openArtworkModal(artwork) {
+  const generation = ++artworkModalGeneration;
+  const userAtOpen = currentUser?.id || null;
+  modalArtworkImage.removeAttribute("src");
   modalArtworkTitle.textContent = artwork.title || "Untitled Artwork";
 
   const author = artwork.display_name || artwork.author_name || "匿名使用者";
@@ -1095,9 +1181,17 @@ function openArtworkModal(artwork) {
 
   artworkModal.classList.remove("hidden-panel");
   document.body.style.overflow = "hidden";
+
+  await prepareArtworkImages([artwork]);
+  if (generation === artworkModalGeneration && userAtOpen === (currentUser?.id || null)) {
+    const source = safeArtworkImageSource(artwork);
+    if (source) modalArtworkImage.src = source;
+    else modalArtworkImage.removeAttribute("src");
+  }
 }
 
 function closeArtworkModal() {
+  artworkModalGeneration++;
   artworkModal.classList.add("hidden-panel");
   modalArtworkImage.src = "";
   document.body.style.overflow = "";
@@ -2542,6 +2636,8 @@ async function uploadArtworkImage(pixelData) {
     .from("artworks")
     .upload(path, blob, {
       contentType: "image/png",
+      // Short cache lifetime for new images; existing CDN/browser caches are not retroactively purged.
+      cacheControl: "60",
       // 永遠不覆寫既有圖片，建立新路徑完成原子式切換。
       upsert: false
     });
@@ -2550,6 +2646,9 @@ async function uploadArtworkImage(pixelData) {
     throw error;
   }
 
+  // Keep image_url only as legacy metadata for compatibility with the existing DB trigger.
+  // getPublicUrl merely constructs a string; after the bucket is private it does not grant access.
+  // All preview/AI read paths use image_path. Never persist a signed URL.
   const { data } = supabaseClient.storage
     .from("artworks")
     .getPublicUrl(path);
@@ -3130,7 +3229,25 @@ async function getVisibleArtworks() {
       return [];
     }
 
-    return data || [];
+    const rows = data || [];
+    // Older versions of public_gallery may omit some visibility metadata.
+    // Fetch the authoritative status via the same RLS-protected artworks table.
+    const missingStatusRows = rows.filter(a => a.is_public === undefined ||
+      a.review_status === undefined || a.lifecycle_status === undefined);
+    if (missingStatusRows.length) {
+      const { data: states, error: statusError } = await supabaseClient
+        .from("artworks")
+        .select("id,is_public,review_status,lifecycle_status")
+        .in("id", missingStatusRows.map(a => a.id));
+      if (statusError) {
+        console.warn("Public artwork status lookup failed");
+        return rows.filter(a => isApprovedPublicImage(a));
+      }
+      const stateMap = new Map((states || []).map(a => [a.id, a]));
+      return rows.map(a => ({ ...a, ...(stateMap.get(a.id) || {}) }))
+        .filter(a => isApprovedPublicImage(a));
+    }
+    return rows.filter(a => isApprovedPublicImage(a));
   }
 
   if (!currentUser) {
@@ -3152,10 +3269,18 @@ async function getVisibleArtworks() {
 }
 
 async function renderGallery() {
+  const generation = ++artworkGalleryGeneration;
+  const requester = currentUser?.id || null;
+  const modeAtStart = currentGalleryMode;
   const artworks = await getVisibleArtworks();
   const artworkIds = artworks.map(artwork => artwork.id);
-  const commentsMap = await getTopCommentsMap(artworkIds);
-  const likedArtworkIds = await getLikedArtworkIds(artworkIds);
+  const [commentsMap, likedArtworkIds] = await Promise.all([
+    getTopCommentsMap(artworkIds),
+    getLikedArtworkIds(artworkIds),
+    prepareArtworkImages(artworks)
+  ]);
+  if (generation !== artworkGalleryGeneration || requester !== (currentUser?.id || null) ||
+      modeAtStart !== currentGalleryMode) return;
 
   galleryGrid.innerHTML = "";
 
@@ -3832,7 +3957,12 @@ async function renderAdminPage() {
     return;
   }
 
+  const generation = ++artworkAdminGeneration;
+  const requester = currentUser?.id || null;
   const artworks = await fetchAdminArtworks();
+  await prepareArtworkImages(artworks);
+  if (!isAdmin || generation !== artworkAdminGeneration ||
+      requester !== (currentUser?.id || null)) return;
 
   const reviewQueue = artworks.filter(isReviewQueueArtwork);
   const publicWorks = artworks.filter(isPublicManagementArtwork);
@@ -4084,25 +4214,34 @@ const postcardCategoryLabels = {
   suggestion: "功能建議", other: "其他"
 };
 
-function updatePostcardStampPreview() {
-  const selected = availablePostcardStamps.get(postcardStampSelect?.value);
-  postcardStampPreview.src = selected ? safeArtworkImageSource(selected) : "annomous.png";
+async function updatePostcardStampPreview() {
+  const stampId = postcardStampSelect?.value;
+  const selected = availablePostcardStamps.get(stampId);
+  const requester = currentUser?.id || null;
+  if (selected && !safeArtworkImageSource(selected)) await prepareArtworkImages([selected]);
+  if (requester !== (currentUser?.id || null) || stampId !== postcardStampSelect?.value) return;
+  postcardStampPreview.src = (selected && safeArtworkImageSource(selected)) || "annomous.png";
 }
 async function loadPostcardStamps() {
   if (!postcardStampSelect) return;
   const lastSelected = postcardStampSelect.value;
+  const requester = currentUser?.id || null;
   postcardStampSelect.replaceChildren(new Option("預設匿名郵票", ""));
   availablePostcardStamps = new Map();
   if (currentUser) {
     const {data,error} = await supabaseClient.from("artworks")
-      .select("id,title,pixel_data,image_url")
+      .select("id,title,pixel_data,image_path,user_id,is_public,review_status,lifecycle_status")
       .eq("user_id",currentUser.id)
       .order("created_at",{ascending:false}).limit(60);
     if (error) console.warn("Postcard stamp list:",error.message);
-    else (data || []).forEach(artwork => {
-      availablePostcardStamps.set(artwork.id,artwork);
-      postcardStampSelect.add(new Option(artwork.title || "Untitled", artwork.id));
-    });
+    else {
+      await prepareArtworkImages(data || []);
+      if (requester !== (currentUser?.id || null)) return;
+      (data || []).forEach(artwork => {
+        availablePostcardStamps.set(artwork.id,artwork);
+        postcardStampSelect.add(new Option(artwork.title || "Untitled", artwork.id));
+      });
+    }
   }
   if (availablePostcardStamps.has(lastSelected)) postcardStampSelect.value = lastSelected;
   updatePostcardStampPreview();
@@ -4170,6 +4309,7 @@ document.querySelectorAll("[data-admin-tab]").forEach(btn => {
 let adminReportArtworkMap = new Map();
 async function renderAdminReports() {
   if (!isAdmin) return;
+  const requester = currentUser?.id || null;
   const list = document.getElementById("adminReportList");
   list.textContent = "讀取檢舉案件中…";
   const {data:reports,error} = await supabaseClient.from("reports")
@@ -4179,13 +4319,15 @@ async function renderAdminReports() {
   if (!reports?.length) {list.innerHTML='<p class="admin-empty">目前沒有檢舉案件。</p>';return;}
   const ids = [...new Set(reports.map(r=>r.artwork_id).filter(Boolean))];
   const {data:artworks,error:artworkError} = await supabaseClient.from("artworks")
-    .select("id,title,image_url,image_path,pixel_data,review_status,is_public,story,created_at")
+    .select("id,title,image_path,pixel_data,user_id,review_status,is_public,lifecycle_status,story,created_at")
     .in("id",ids);
   if (artworkError) console.warn("Report artwork lookup:",artworkError.message);
+  await prepareArtworkImages(artworks || []);
+  if (!isAdmin || requester !== (currentUser?.id || null)) return;
   adminReportArtworkMap = new Map((artworks || []).map(a=>[a.id,a]));
   list.innerHTML = reports.map(report => {
     const a=adminReportArtworkMap.get(report.artwork_id);
-    const src=a ? safeArtworkImageSource(a):"annomous.png";
+    const src=(a && safeArtworkImageSource(a)) || "annomous.png";
     const date=report.created_at?new Date(report.created_at).toLocaleString():"";
     const status=report.status||"open";
     return `<article class="admin-message-card"><img src="${escapeAttr(src)}" alt="檢舉作品圖片" />
@@ -4218,6 +4360,7 @@ document.getElementById("adminReportRefreshBtn")?.addEventListener("click", rend
 let adminSuggestionStampMap = new Map();
 async function renderAdminSuggestions() {
   if (!isAdmin) return;
+  const requester = currentUser?.id || null;
   const list = document.getElementById("adminSuggestionList");
   list.textContent = "讀取明信片中…";
   const {data:letters,error} = await supabaseClient.from("postcards")
@@ -4229,13 +4372,18 @@ async function renderAdminSuggestions() {
   adminSuggestionStampMap = new Map();
   if (ids.length) {
     const {data,error:stampError}=await supabaseClient.from("artworks")
-      .select("id,image_url,pixel_data,title").in("id",ids);
+      .select("id,image_path,pixel_data,title,user_id,is_public,review_status,lifecycle_status").in("id",ids);
     if (stampError) console.warn("Postcard image lookup:",stampError.message);
-    else adminSuggestionStampMap=new Map((data||[]).map(a=>[a.id,a]));
+    else {
+      await prepareArtworkImages(data || []);
+      if (!isAdmin || requester !== (currentUser?.id || null)) return;
+      adminSuggestionStampMap=new Map((data||[]).map(a=>[a.id,a]));
+    }
   }
+  if (!isAdmin || requester !== (currentUser?.id || null)) return;
   list.innerHTML=letters.map(letter=>{
     const stamp=adminSuggestionStampMap.get(letter.stamp_artwork_id);
-    const image=stamp?safeArtworkImageSource(stamp):"annomous.png";
+    const image=(stamp && safeArtworkImageSource(stamp)) || "annomous.png";
     const date=letter.created_at?new Date(letter.created_at).toLocaleString():"";
     const status=letter.status||"new";
     return `<article class="admin-message-card"><img src="${escapeAttr(image)}" alt="使用者明信片郵票" />
@@ -4430,7 +4578,24 @@ async function initApp() {
 }
 
 supabaseClient.auth.onAuthStateChange((event, session) => {
-  currentUser = session?.user || null;
+  const nextUser = session?.user || null;
+  if ((currentUser?.id || null) !== (nextUser?.id || null)) {
+    artworkGalleryGeneration++;
+    artworkAdminGeneration++;
+    artworkModalGeneration++;
+    galleryGrid.replaceChildren();
+    [adminReviewGrid, adminPublicGrid, adminAllGrid,
+      document.getElementById("adminReportList"),
+      document.getElementById("adminSuggestionList")].forEach(el => el?.replaceChildren());
+    availablePostcardStamps.clear();
+    adminReportArtworkMap.clear();
+    adminSuggestionStampMap.clear();
+    postcardStampSelect?.replaceChildren(new Option("預設匿名郵票", ""));
+    if (postcardStampPreview) postcardStampPreview.src = "annomous.png";
+    closeArtworkModal();
+    isAdmin = false;
+  }
+  currentUser = nextUser;
 
   setTimeout(async () => {
     if (event === "PASSWORD_RECOVERY") {
